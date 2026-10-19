@@ -35,6 +35,7 @@ final class NomenEngine: ObservableObject {
     var onHistoryChanged: (() -> Void)?
 
     private var watcher: FolderWatcher?
+    private let recorder = ActivationRecorder()
     private var recheckTimer: Timer?
     private var startDate = Date()
     /// Files already looked at, by inode rather than path. A rename keeps the inode, so a
@@ -52,6 +53,7 @@ final class NomenEngine: ObservableObject {
 
     func start() {
         startDate = Date()
+        recorder.start()
         Namer.warmUp()
         nmLog("engine: started; model state \(Namer.modelState)")
         watch(ScreenshotFolder.current())
@@ -63,6 +65,7 @@ final class NomenEngine: ObservableObject {
     func stop() {
         watcher?.stop()
         recheckTimer?.invalidate()
+        recorder.stop()
     }
 
     private func watch(_ url: URL) {
@@ -117,8 +120,12 @@ final class NomenEngine: ObservableObject {
         guard let metadata = ScreenshotMetadata.read(from: url) else { return }
         // Context first, before anything slow: the windows on screen are the witness, and
         // the longer Nomen waits the more likely the user has moved on.
-        let context = CaptureContext.find(for: metadata)
-        nmLog("engine: \(url.lastPathComponent) is a \(metadata.type.rawValue) capture of \(context.appName ?? "unknown app")")
+        // Only the time in the name is the moment of capture. The file's creation date is
+        // seconds later, which is the very gap the history exists to look past.
+        let frontmost = captureDateFromName(of: url).flatMap { recorder.history.frontmost(at: $0) }
+        let context = CaptureContext.find(for: metadata, frontmostAtCapture: frontmost)
+        nmLog("engine: \(url.lastPathComponent) is a \(metadata.type.rawValue) capture of \(context.appName ?? "unknown app")"
+              + " (in front when taken: \(frontmost ?? "unknown"))")
 
         guard await waitUntilStable(url) else {
             nmLog("engine: \(url.lastPathComponent) never settled; left alone")
@@ -180,14 +187,20 @@ final class NomenEngine: ObservableObject {
     /// the screenshot was taken. The file's creation date is about five seconds later,
     /// when the floating thumbnail went away, so it is only the fallback.
     private func captureDate(of url: URL) -> Date? {
+        captureDateFromName(of: url) ?? (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+    }
+
+    /// The capture time in the name alone, or nil. Whole seconds: the capture happened at or
+    /// after this moment, and an area is selected well after its app comes to the front, so
+    /// the app in front at the start of that second is the one the capture was taken in.
+    private func captureDateFromName(of url: URL) -> Date? {
         let name = url.deletingPathExtension().lastPathComponent
-        if let match = name.range(of: #"\d{4}-\d{2}-\d{2} at \d{1,2}\.\d{2}\.\d{2}"#, options: .regularExpression) {
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "en_US_POSIX")
-            f.dateFormat = "yyyy-MM-dd 'at' H.mm.ss"
-            if let d = f.date(from: String(name[match])) { return d }
-        }
-        return (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+        guard let match = name.range(of: #"\d{4}-\d{2}-\d{2} at \d{1,2}\.\d{2}\.\d{2}"#, options: .regularExpression)
+        else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd 'at' H.mm.ss"
+        return f.date(from: String(name[match]))
     }
 
     // MARK: - Undo

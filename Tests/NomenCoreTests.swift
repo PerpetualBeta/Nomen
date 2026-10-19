@@ -118,6 +118,75 @@ final class WindowPickerTests: XCTestCase {
     }
 }
 
+final class CaptureTimeTests: XCTestCase {
+
+    private func w(_ owner: String, _ r: CGRect) -> WindowInfo {
+        WindowInfo(ownerName: owner, ownerPID: 1, title: nil, bounds: r, layer: 0)
+    }
+
+    private let rect = CGRect(x: 412, y: 926, width: 857, height: 318)   // 2026-10-19's Teams capture
+    private let full = CGRect(x: 62, y: 41, width: 1239, height: 1389)
+
+    func testTeamsOnAnotherSpaceBeatsGhosttyInFrontNow() {
+        // Taken in Teams, file arrived 6 s later with Ghostty in front and Teams off screen.
+        let pick = WindowPicker.pick(for: rect, among: [w("Ghostty", full)], frontmostAtCapture: "Microsoft Teams")
+        XCTAssertEqual(pick?.appName, "Microsoft Teams")
+        XCTAssertNil(pick?.window)
+    }
+
+    func testCaptureAppWindowStillOverTheAreaIsUsedEvenWhenCovered() {
+        let pick = WindowPicker.pick(for: rect, among: [w("Ghostty", full), w("Microsoft Teams", full)],
+                                     frontmostAtCapture: "Microsoft Teams")
+        XCTAssertEqual(pick?.appName, "Microsoft Teams")
+        XCTAssertEqual(pick?.window?.ownerName, "Microsoft Teams")
+    }
+
+    func testCaptureOfAWindowBehindTheFrontAppStillFindsThatWindow() {
+        // In front: a small Ghostty window elsewhere. The area is over Safari behind it.
+        let pick = WindowPicker.pick(for: rect,
+                                     among: [w("Ghostty", CGRect(x: 2000, y: 0, width: 400, height: 300)), w("Safari", full)],
+                                     frontmostAtCapture: "Ghostty")
+        XCTAssertEqual(pick?.appName, "Safari")
+    }
+
+    func testUnknownFrontmostBehavesAsBefore() {
+        let pick = WindowPicker.pick(for: rect, among: [w("Ghostty", full), w("Microsoft Teams", full)],
+                                     frontmostAtCapture: nil)
+        XCTAssertEqual(pick?.appName, "Ghostty")
+    }
+
+    func testHistoryAnswersForTheMomentAsked() {
+        var h = ActivationHistory()
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        h.record("Microsoft Teams", at: t)
+        h.record("Ghostty", at: t + 3)
+        XCTAssertEqual(h.frontmost(at: t + 1), "Microsoft Teams")
+        XCTAssertEqual(h.frontmost(at: t + 4), "Ghostty")
+        XCTAssertNil(h.frontmost(at: t - 1))
+    }
+
+    func testCaptureUIIsNeverRecorded() {
+        var h = ActivationHistory()
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        h.record("Microsoft Teams", at: t)
+        h.record("screencaptureui", at: t + 1)
+        XCTAssertEqual(h.frontmost(at: t + 2), "Microsoft Teams")
+    }
+
+    func testALongStintSurvivesUntilItEndsLongAgo() {
+        // Teams in front for 20 minutes, then Ghostty: a capture just before the switch must
+        // still find Teams although Teams came to the front beyond the retention window.
+        var h = ActivationHistory()
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        h.record("Microsoft Teams", at: t)
+        h.record("Ghostty", at: t + 20 * 60)
+        XCTAssertEqual(h.frontmost(at: t + 20 * 60 - 2), "Microsoft Teams")
+        h.record("Safari", at: t + 20 * 60 + ActivationHistory.retention + 1)
+        XCTAssertNil(h.frontmost(at: t + 20 * 60 - 2))
+        XCTAssertEqual(h.frontmost(at: t + 20 * 60 + 1), "Ghostty")
+    }
+}
+
 final class RuleNamerTests: XCTestCase {
 
     func testAppThenSubstantialWords() {

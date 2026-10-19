@@ -39,6 +39,33 @@ public enum WindowPicker {
     /// was mostly of something else, and naming it after this window would mislead.
     public static let minimumCoverage = 0.5
 
+    /// What a capture of `rect` was of: an app, and the window when one can be named.
+    public struct Pick: Equatable {
+        public let appName: String
+        public let window: WindowInfo?
+    }
+
+    /// The app a capture of `rect` was taken in, given the app that was in front when it was
+    /// taken, if that is known.
+    ///
+    /// The windows are read seconds after the capture, so the frontmost one over the area may
+    /// belong to an app the user switched to since. The app in front at capture time is the
+    /// better witness:
+    /// - one of its windows still covers the area: that window, with its title.
+    /// - it has no window on screen at all (hidden, or on another space now): that app.
+    /// - it has windows on screen, none over the area: the capture was of something behind
+    ///   it, so the window over the area wins, as it always did.
+    /// Without a frontmost app, the window over the area, as before.
+    public static func pick(for rect: CGRect, among windows: [WindowInfo],
+                            frontmostAtCapture: String?) -> Pick? {
+        if let app = frontmostAtCapture, !ignoredOwners.contains(app) {
+            let own = windows.filter { $0.layer == 0 && $0.ownerName == app }
+            if let w = pick(for: rect, among: own) { return Pick(appName: app, window: w) }
+            if own.isEmpty { return Pick(appName: app, window: nil) }
+        }
+        return pick(for: rect, among: windows).map { Pick(appName: $0.ownerName, window: $0) }
+    }
+
     /// The best window for `rect`, or nil. `windows` must be front to back, which is the
     /// order `CGWindowListCopyWindowInfo` returns.
     public static func pick(for rect: CGRect, among windows: [WindowInfo]) -> WindowInfo? {
