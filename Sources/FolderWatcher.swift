@@ -7,6 +7,11 @@ import Foundation
 /// FSEvents would add history and recursion that a single screenshot folder does not use.
 /// Events arrive in bursts (screencaptureui writes, renames and sets attributes in quick
 /// succession), so they are coalesced into one callback after a short quiet period.
+///
+/// The engine also scans on a timer as a safety net: this descriptor is on the inode the
+/// folder held when it was opened, and a folder replaced in place leaves the descriptor
+/// behind. The scan follows the folder's path fresh each time, so it still sees new
+/// files.
 final class FolderWatcher {
 
     /// Quiet time after the last event before the folder is looked at. Long enough to fold
@@ -32,7 +37,23 @@ final class FolderWatcher {
         source.setCancelHandler { close(fd) }
         self.source = source
         source.resume()
-        nmLog("watcher: watching \(folder.path)")
+        nmLog("watcher: watching \(folder.path)\(Self.resolutionNote(for: folder))")
+    }
+
+    /// What the watched path resolves to, for the log. The screenshot location is often a
+    /// symlink (a Dropbox or iCloud Desktop points into `~/Library/CloudStorage`), and the
+    /// descriptor opened here is on the resolved folder, so that is what is actually
+    /// watched. Naming it makes a silent cloud-sync folder visible in the log.
+    static func resolutionNote(for folder: URL) -> String {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard realpath(folder.path, &buf) != nil, String(cString: buf) != folder.path
+        else { return "" }
+        let resolved = String(cString: buf)
+        let cloudRoot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/CloudStorage", isDirectory: true).path
+        return resolved.hasPrefix(cloudRoot)
+            ? " (resolves to \(resolved); managed by a cloud sync provider)"
+            : " (resolves to \(resolved))"
     }
 
     deinit { source?.cancel() }

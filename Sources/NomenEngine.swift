@@ -21,6 +21,14 @@ final class NomenEngine: ObservableObject {
     /// Screenshot app while Nomen runs. No notification is posted for that change.
     static let folderRecheckInterval: TimeInterval = 30
 
+    /// How often the folder is scanned even when the watcher has reported nothing. The
+    /// watcher's descriptor is on the inode the folder held when it was opened; a folder
+    /// replaced in place leaves the descriptor behind, and no event will ever wake the
+    /// app for the new files. The safety net keeps Nomen working then, at the cost of
+    /// this delay before a rename. Five seconds is long enough to keep the cost of the
+    /// extra listing negligible and short enough that a rename still feels immediate.
+    static let safetyNetScanInterval: TimeInterval = 5
+
     @Published private(set) var history: RenameHistory
     @Published private(set) var folder: URL
     @Published private(set) var isWorking = false
@@ -37,11 +45,15 @@ final class NomenEngine: ObservableObject {
     private var watcher: FolderWatcher?
     private let recorder = ActivationRecorder()
     private var recheckTimer: Timer?
+    private var safetyNetTimer: Timer?
     private var startDate = Date()
     /// Files already looked at, by inode rather than path. A rename keeps the inode, so a
     /// screenshot the user renames before Nomen reaches it, or one Nomen has just renamed,
     /// is not mistaken for a new file under its new name.
     private var seen = Set<UInt64>()
+    /// Files skipped on a scan (not a screenshot, already marked). The safety-net scan
+    /// re-encounters them on every pass, so each is logged once rather than on every scan.
+    private var skipLogged = Set<UInt64>()
     private var queue: [URL] = []
 
     init() {
@@ -57,14 +69,25 @@ final class NomenEngine: ObservableObject {
         Namer.warmUp()
         nmLog("engine: started; model state \(Namer.modelState)")
         watch(ScreenshotFolder.current())
-        recheckTimer = Timer.scheduledTimer(withTimeInterval: Self.folderRecheckInterval, repeats: true) { [weak self] _ in
+        // Both timers run in common modes: while the status item menu is open the main
+        // run loop is in menu tracking mode, where default-mode timers do not tick.
+        // Reading the rename history should not pause the renaming.
+        let recheck = Timer(timeInterval: Self.folderRecheckInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.recheckFolder() }
         }
+        RunLoop.main.add(recheck, forMode: .common)
+        recheckTimer = recheck
+        let safetyNet = Timer(timeInterval: Self.safetyNetScanInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.scan() }
+        }
+        RunLoop.main.add(safetyNet, forMode: .common)
+        safetyNetTimer = safetyNet
     }
 
     func stop() {
         watcher?.stop()
         recheckTimer?.invalidate()
+        safetyNetTimer?.invalidate()
         recorder.stop()
     }
 
@@ -87,20 +110,41 @@ final class NomenEngine: ObservableObject {
 
     private func scan() {
         guard !isPaused else { return }
+        // List by path, not by URL. On macOS 27 the URL form fails with ENOTDIR when
+        // the folder is a symlink — a Dropbox or iCloud Desktop, the most common way
+        // to point the screenshot location at a synced folder — and the swallowed
+        // error stopped every scan with no log line at all. The path form follows the
+        // link, as the watcher's open() already does.
         let keys: [URLResourceKey] = [.creationDateKey, .isRegularFileKey]
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return }
-        for url in entries {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
+        for name in names where !name.hasPrefix(".") {
+            let url = folder.appendingPathComponent(name)
             guard let inode = inode(of: url), !seen.contains(inode) else { continue }
             let values = try? url.resourceValues(forKeys: Set(keys))
-            guard values?.isRegularFile == true,
-                  let created = values?.creationDate, created >= startDate else { continue }
-            guard !hasMarker(url), ScreenshotMetadata.read(from: url) != nil else { continue }
+            guard values?.isRegularFile == true else { continue }
+            // Files that were already in the folder when Nomen started are left alone.
+            guard let created = values?.creationDate, created >= startDate else { continue }
+            guard !hasMarker(url) else {
+                logSkipOnce(inode) { "engine: ignored \(url.lastPathComponent): already marked as renamed" }
+                continue
+            }
+            // A file that is not a screenshot macOS wrote. Left unlogged, this skip makes
+            // a misbehaving folder undiagnosable: a screenshot that arrives without its
+            // capture attribute is dropped with no trace in the log.
+            guard ScreenshotMetadata.read(from: url) != nil else {
+                logSkipOnce(inode) { "engine: ignored \(url.lastPathComponent): not tagged as a screenshot" }
+                continue
+            }
             seen.insert(inode)
             queue.append(url)
             nmLog("engine: new screenshot \(url.lastPathComponent)")
         }
         processNext()
+    }
+
+    private func logSkipOnce(_ inode: UInt64, _ line: () -> String) {
+        guard skipLogged.insert(inode).inserted else { return }
+        nmLog(line())
     }
 
     private func processNext() {
